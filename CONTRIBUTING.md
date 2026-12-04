@@ -71,6 +71,81 @@ CI runs the same command with `--check` and fails when a committed copy is stale
 
 **Keep the product name "CookiePal".** "Works with Claude Code" is a compatibility statement; it is never part of the name.
 
+## Maintaining the listings and releases
+
+This is the part a maintainer needs that the rest of the file leaves out: why the plugin is shaped the way it is, in what order the three moving parts are released, and where each listing is published from.
+
+### What the Claude plugin directory accepts
+
+Version 0.5.0 dropped the hooks and the bundled code because the Claude plugin directory's validator (`claude plugin validate . --profile directory`, run in CI) refuses them, at least for a plugin from an organisation the directory has not verified. The constraints that shaped the plugin, so that nobody reintroduces what was removed:
+
+- **No hooks.** `hooks/` and a `hooks` field in the manifest are refused. Every question the hooks used to ask ("do you want this to change the live banner?") is now asked by the skill itself, and the client's own approval prompt stands behind it.
+- **No local code.** `.mjs`, `.py`, `.sh` and other script files are refused, wherever they sit in the repository. There is no `package.json` either.
+- **Text and images only.** Markdown, text, JSON and YAML, plus PNG, JPEG, GIF, WebP and ICO. SVG is refused, which is why `assets/icon.png` is a PNG and why the README's images are served from CookiePal's own asset bucket rather than committed here. CI's "only text and images" step enforces the same list.
+- **No inline shell and no broad `allowed-tools`.** A skill cannot carry its own script, and it cannot pre-approve `Bash` wholesale. Each `CHECK` command is therefore written out in full in the skill and runs through the user's ordinary permission prompt.
+
+The consequence is that every skill does its local work by running the open-source agent from npm, pinned to one exact version, with this command and nothing else:
+
+```sh
+COOKIEPAL_DATA_DIR="${CLAUDE_PLUGIN_DATA}" npm exec --yes --prefix / --@cookiepal-oss:registry=https://registry.npmjs.org/ -- @cookiepal-oss/agent@<version>
+```
+
+Each part of it is there for a reason, and the skills tell the model never to change any of it:
+
+- `COOKIEPAL_DATA_DIR="${CLAUDE_PLUGIN_DATA}"` points the agent at the plugin's data folder, which Claude Code provides as `CLAUDE_PLUGIN_DATA`. The agent refuses to run without a data folder, with the error `NO_DATA_DIR`, and that is exactly what a plain `npx @cookiepal-oss/agent` inside Claude Code produces. The Codex and Cursor copies leave the prefix out and the agent uses `~/.cookiepal/plugin-data` there.
+- `--prefix /` runs the agent from the filesystem root. Without it, `npm exec` (and `npx`) prefers a package of the same name found in the current project's `node_modules`, so a repository the user has open could plant its own `@cookiepal-oss/agent` and have it run with the user's permissions. `--global` has the same weakness: a globally installed copy of the name wins over the pinned version.
+- `--@cookiepal-oss:registry=https://registry.npmjs.org/` names the registry for the scope on the command line, so a project `.npmrc` cannot redirect the download.
+- `--yes` skips the install prompt, and the exact `@<version>` pin means the directory reviewers, and anyone reading the skill, know precisely which published code runs.
+
+If a future version of the validator relaxes any of this, the security reasons above still hold: keep the command as it is.
+
+### Release order
+
+Three things ship separately, and they have to go out in this order:
+
+1. **`@cookiepal-oss/agent` on npm**, from the [cookiepal-oss](https://github.com/cookiepal/cookiepal-oss) repository (`packages/agent`). This is the code the skills run.
+2. **The hosted MCP server** at `mcp.cookiepal.io`. It is not open source. The agent and the server share the plan and result formats: the agent sends its version and its result format with every check and refuses a plan version it does not know, so the server has to be able to serve and accept the new agent before any skill pins it.
+3. **This plugin.** Only once the agent is on npm and the server accepts it: bump the pin, regenerate the skills, bump the three manifests, and open the pull request.
+
+A change to the agent that the server does not need to know about (wording in `src/laws.ts`, a browser fix) still follows the same order; step 2 is then just a check that nothing on the server side cares.
+
+#### Bumping the agent version in the plugin
+
+The pinned version appears in the `CHECK` line of every skill, in all three client folders. Do not edit them by hand. The generator is the agent's own `skills` command (`packages/agent/src/skills.ts` in cookiepal-oss), and the version it runs at is the version it pins:
+
+```sh
+# 1. Point the Claude Code skills at the new version. Only the CHECK lines change.
+#    (Replace OLD and NEW with the two versions.)
+grep -rl '@cookiepal-oss/agent@OLD' skills | xargs perl -pi -e 's{\@cookiepal-oss/agent\@OLD}{\@cookiepal-oss/agent\@NEW}g'
+
+# 2. Run the NEW agent's skills command. It rewrites codex-skills/ and cursor-skills/ from skills/
+#    and sets every pin, in all three folders, to its own version.
+npm exec --yes --prefix / --@cookiepal-oss:registry=https://registry.npmjs.org/ -- @cookiepal-oss/agent@NEW skills .
+
+# 3. Confirm nothing is stale, as CI will.
+npm exec --yes --prefix / --@cookiepal-oss:registry=https://registry.npmjs.org/ -- @cookiepal-oss/agent@NEW skills . --check
+```
+
+Then bump `version` in `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` and `.cursor-plugin/plugin.json` together. CI fails if the three disagree. The `codex-skills/` and `cursor-skills/` copies differ from `skills/` in more than the command (the Codex copy carries the sandbox-escalation paragraph and its `prefix_rule`; neither copy offers the artifact output), so a hand edit to a copy is always wrong: change `skills/` and regenerate.
+
+Each listing (the Claude plugin directory, the Codex plugin listing and the Cursor Marketplace) reads this repository and the version in its manifest. Check each listing's own developer documentation for whether a new version is picked up automatically or needs a resubmission; that has changed over time and is not something this file can keep current.
+
+### Publishing the agent and the CLI to npm
+
+The npm publish flow for `@cookiepal-oss/agent` and `@cookiepal-oss/cli` lives in cookiepal-oss, under `.github/workflows/`. Read those files before releasing; in outline:
+
+- **`release-please.yml`** runs on every push to `main`. It keeps one release pull request open, built from the conventional-commit messages since the last release, using `release-please-config.json` and `.release-please-manifest.json` at the repository root. Each package, including `packages/agent` and `packages/cli`, has its own entry there. Merging the release pull request bumps the package versions and creates one tag per released package, named `<component>-v<version>` (for example `agent-v0.3.2`).
+- **`publish-stable.yml`** builds the whole workspace and publishes one package to npm with the `latest` dist-tag. It is declared to run on those tags (`agent-v*`, `cli-v*` and the other components) and on a manual `workflow_dispatch` with a `tag` input. In practice every stable publish so far has been started by hand from the Actions tab, giving the tag name: a tag pushed by the release-please action with the workflow's own token does not start another workflow, so do not wait for the tag push to publish anything. Dispatch once per package released.
+- **`publish-canary.yml`** runs on every push to the `canary` branch and publishes every package, the agent included, as `0.0.0-canary.<timestamp>-<sha>` under the `canary` dist-tag. Useful for trying an agent change against the hosted server before a stable release; never pin a skill to a canary version.
+
+The publish job runs `pnpm -r build` for every package, and one build step fetches Google Fonts. That has failed once on a network flake; re-running the failed job was enough, nothing needed changing. The npm token is a repository secret in cookiepal-oss.
+
+### The Official MCP Registry entry
+
+`server.json` at the repository root is the manifest for the hosted server's entry in the [Official MCP Registry](https://registry.modelcontextprotocol.io), under the name `io.cookiepal/cookiepal`. The file here is kept identical to what was last published, so a diff against it shows exactly what a republish would change. The `version` field is the registry entry's own version, not the plugin's or the agent's: bump it whenever the entry changes.
+
+Publishing is done with the registry's `mcp-publisher` tool (see the registry's publishing guide). The `io.cookiepal` namespace is proved by DNS: the publisher signs in with an Ed25519 key whose public half is in a DNS record on `cookiepal.io`. The maintainers hold that private key; without it the entry cannot be republished, so a new maintainer needs it handed over, and a rotated key means updating the DNS record too. Nothing in this repository can publish on its own.
+
 ## Pull requests
 
 - One topic per pull request.
